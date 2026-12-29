@@ -5,6 +5,7 @@ import android.accessibilityservice.GestureDescription
 import android.graphics.Path
 import android.os.Handler
 import android.os.Looper
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import org.json.JSONArray
@@ -38,6 +39,14 @@ class XcolAccessibilityService : AccessibilityService() {
     }
 
     override fun onKeyEvent(event: KeyEvent): Boolean {
+        // Ignore system keys (Volume, Power, Back) so phone buttons stay normal
+        val src = event.source
+        val isGamepad = (src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+            (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
+            KeyEvent.isGamepadButton(event.keyCode)
+
+        if (!isGamepad) return false
+
         val devName = event.device?.name ?: "Unknown"
         keyEventListener?.invoke(event.keyCode, event.action, devName)
 
@@ -59,11 +68,12 @@ class XcolAccessibilityService : AccessibilityService() {
         for (node in matched) {
             val x = node.xPct * screenW
             val y = node.yPct * screenH
+            val holdMs = node.tapDurationMs.coerceIn(45L, 200L)
 
             when (node.mode) {
                 "NORMAL" -> {
                     if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                        tap(x, y)
+                        swipe(x, y, x, y, holdMs)
                     }
                     consumed = true
                 }
@@ -71,13 +81,14 @@ class XcolAccessibilityService : AccessibilityService() {
                     if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                         val active = !(toggleStates[node.keyCode] ?: false)
                         toggleStates[node.keyCode] = active
-                        if (active) startTurbo(node.keyCode, x, y, node.turboMs) else stopTurbo(node.keyCode)
+                        if (active) startTurbo(node.keyCode, x, y, node.turboMs, holdMs)
+                        else stopTurbo(node.keyCode)
                     }
                     consumed = true
                 }
                 "TURBO" -> {
                     if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                        startTurbo(node.keyCode, x, y, node.turboMs)
+                        startTurbo(node.keyCode, x, y, node.turboMs, holdMs)
                     } else if (event.action == KeyEvent.ACTION_UP) {
                         stopTurbo(node.keyCode)
                     }
@@ -88,15 +99,10 @@ class XcolAccessibilityService : AccessibilityService() {
         return consumed
     }
 
-    fun tap(x: Float, y: Float): Boolean {
-        val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 45L)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        return dispatchGesture(gesture, null, null)
-    }
+    fun tap(x: Float, y: Float): Boolean = swipe(x, y, x, y, 75L)
 
-    fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 80L): Boolean {
-        val safeDuration = durationMs.coerceIn(10L, 1000L)
+    fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 75L): Boolean {
+        val safeDuration = durationMs.coerceIn(15L, 1000L)
         val path = Path().apply {
             moveTo(x1, y1)
             lineTo(x2, y2)
@@ -106,12 +112,13 @@ class XcolAccessibilityService : AccessibilityService() {
         return dispatchGesture(gesture, null, null)
     }
 
-    private fun startTurbo(keyCode: Int, x: Float, y: Float, rateMs: Long) {
+    private fun startTurbo(keyCode: Int, x: Float, y: Float, rateMs: Long, holdMs: Long) {
         stopTurbo(keyCode)
         val safeRate = rateMs.coerceIn(30L, 400L)
+        val safeHold = holdMs.coerceAtMost((safeRate - 10L).coerceAtLeast(25L))
         val r = object : Runnable {
             override fun run() {
-                tap(x, y)
+                swipe(x, y, x, y, safeHold)
                 mainHandler.postDelayed(this, safeRate)
             }
         }
@@ -133,7 +140,8 @@ class XcolAccessibilityService : AccessibilityService() {
         val xPct: Float,
         val yPct: Float,
         val mode: String = "NORMAL",
-        val turboMs: Long = 90L
+        val turboMs: Long = 90L,
+        val tapDurationMs: Long = 75L
     )
 
     companion object {
@@ -148,11 +156,10 @@ class XcolAccessibilityService : AccessibilityService() {
             val out = mutableListOf<MappedNode>()
             try {
                 val trimmed = json.trim()
-                val arr: JSONArray = if (trimmed.startsWith("{")) {
-                    JSONObject(trimmed).optJSONArray("nodes") ?: JSONArray()
-                } else {
-                    JSONArray(trimmed)
-                }
+                val rootObj = if (trimmed.startsWith("{")) JSONObject(trimmed) else null
+                val defaultHold = rootObj?.optLong("tapDurationMs", 75L) ?: 75L
+                val arr: JSONArray = rootObj?.optJSONArray("nodes") ?: JSONArray(trimmed)
+
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
                     val keyCode = obj.optInt("keyCode", obj.optInt("android_key_code", 0))
@@ -160,8 +167,9 @@ class XcolAccessibilityService : AccessibilityService() {
                     val yPct = obj.optDouble("y_pct", obj.optDouble("yPct", 0.5)).toFloat()
                     val mode = obj.optString("mode", "NORMAL")
                     val turboMs = obj.optLong("turbo_ms", obj.optLong("turboRateMs", 90L))
-                    if (keyCode > 0) {
-                        out.add(MappedNode(keyCode, xPct, yPct, mode, turboMs))
+                    // Allow negative virtual codes (VIRTUAL_L2/R2/HAT) as well as positive hardware keyCodes
+                    if (keyCode != 0) {
+                        out.add(MappedNode(keyCode, xPct, yPct, mode, turboMs, defaultHold))
                     }
                 }
             } catch (_: Exception) {
